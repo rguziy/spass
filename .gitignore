@@ -16,9 +16,6 @@ build/
 # GoLand IDE files
 .idea/
 
-# Go modules cache
-/go.sum
-
 # logs and temp files
 *.log
 *.tmp

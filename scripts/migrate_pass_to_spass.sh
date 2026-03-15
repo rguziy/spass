@@ -9,11 +9,11 @@ find ~/.password-store -name "*.gpg" | while read gpgfile; do
     # Convert file path to service name
     rel_path="${gpgfile#$HOME/.password-store/}"
     service="${rel_path%.gpg}"
-    
+
     echo "Migrating: $service"
-    
+
     # Decrypt with 'pass' and pipe to 'spass' using silent mode
-    pass show "$service" | ./spass -s add "$service"
+    pass show "$service" | spass -s add "$service"
 done
 
-echo "Done! Run './spass list' to verify."
+echo "Done! Run 'spass list' to verify."

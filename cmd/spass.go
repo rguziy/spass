@@ -11,8 +11,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"filippo.io/age"
+	"golang.org/x/term"
 	"gopkg.in/ini.v1"
 )
 
@@ -192,11 +194,28 @@ func list() {
 //
 // If the service is successfully added, a success message is printed.
 func add(service, keyPath string, silent bool) {
+	var pass string
 	if !silent {
 		fmt.Printf("Enter password for [%s]: ", service)
+		// Read password from terminal to avoid showing it
+		bytePass, err := term.ReadPassword(int(syscall.Stdin))
+		if err != nil {
+			fmt.Println("\nError reading password")
+			return
+		}
+		pass = string(bytePass)
+		fmt.Println()
+	} else {
+		// Silent mode - read password from stdin
+		reader := bufio.NewReader(os.Stdin)
+		rawPass, _ := reader.ReadString('\n')
+		pass = strings.TrimSpace(rawPass)
 	}
-	pass, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	pass = strings.TrimSpace(pass)
+
+	if pass == "" {
+		fmt.Println("Error: Password cannot be empty")
+		return
+	}
 
 	id := getIdentity(keyPath).(*age.X25519Identity)
 	buf := &bytes.Buffer{}
@@ -248,6 +267,10 @@ func show(service, keyPath string) {
 		return
 	}
 	io.Copy(os.Stdout, r)
+	// If stdout is a terminal, add a newline for readability
+	if fileInfo, _ := os.Stdout.Stat(); (fileInfo.Mode() & os.ModeCharDevice) != 0 {
+		fmt.Println()
+	}
 }
 
 // Remove a service from the database.

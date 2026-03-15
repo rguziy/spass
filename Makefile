@@ -1,45 +1,55 @@
-﻿# Go parameters
-GO        := go
-GOOS      ?= $(shell go env GOOS)
-GOARCH    ?= $(shell go env GOARCH)
+﻿BINARY_NAME := spass
+VERSION     := 1.0.1
+BUILD_DIR   := build
+CMD_PATH    := ./cmd/spass.go
 
-# Output directory
-BUILD_DIR := build
+PLATFORMS := \
+	linux/amd64 \
+	linux/arm/5 \
+	linux/arm/6 \
+	linux/arm/7 \
+	windows/amd64
 
-# Find all subdirectories in cmd/
-CMDS := $(notdir $(wildcard cmd/*))
-
-# Executable extension
-ifeq ($(GOOS),windows)
-    EXT := .exe
-    MKDIR := if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
+ifeq ($(OS),Windows_NT)
     RM    := if exist "$(BUILD_DIR)" rmdir /S /Q "$(BUILD_DIR)"
-    ECHO  := @echo
+    MKDIR := if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
+    ZIP   := powershell Compress-Archive -Path
 else
-    EXT :=
-    MKDIR := mkdir -p $(BUILD_DIR)
     RM    := rm -rf $(BUILD_DIR)
-    ECHO  := @echo
+    MKDIR := mkdir -p $(BUILD_DIR)
+    ZIP   := zip -j
 endif
 
-# Default target
-all: clean $(CMDS)
+.PHONY: all clean release help
 
-# Pattern rule to build each command
-$(CMDS):
-	$(ECHO) Building $@...
+all: clean release
+
+release: $(PLATFORMS)
+
+$(PLATFORMS):
+	$(eval OS := $(word 1,$(subst /, ,$@)))
+	$(eval ARCH := $(word 2,$(subst /, ,$@)))
+	$(eval ARM := $(word 3,$(subst /, ,$@)))
+	
+	@echo "🚀 Building for $(OS)/$(ARCH) $(if $(ARM),v$(ARM))..."
 	$(MKDIR)
-	$(GO) build -o $(BUILD_DIR)/$@$(EXT) ./cmd/$@
 
-# Clean up binaries
+	$(eval EXT := $(if $(filter windows,$(OS)),.exe,))
+	$(eval RELEASE_NAME := $(BINARY_NAME)-$(VERSION)-$(OS)-$(ARCH)$(if $(ARM),v$(ARM),))
+	
+	GOOS=$(OS) GOARCH=$(ARCH) $(if $(ARM),GOARM=$(ARM),) \
+	go build -ldflags="-s -w" -o $(BUILD_DIR)/$(BINARY_NAME)$(EXT) $(CMD_PATH)
+	
+	@if [ "$(OS)" != "Windows_NT" ]; then \
+		$(ZIP) $(BUILD_DIR)/$(RELEASE_NAME).zip $(BUILD_DIR)/$(BINARY_NAME)$(EXT); \
+		rm $(BUILD_DIR)/$(BINARY_NAME)$(EXT); \
+	fi
+
 clean:
-	$(ECHO) Cleaning build directory...
+	@echo "Cleaning build directory..."
 	$(RM)
 
-# Show available commands
-list:
-	$(ECHO) Available commands:
-	@for cmd in $(CMDS); do echo " - $$cmd"; done
-
-.PHONY: all clean list $(CMDS)
-
+help:
+	@echo "Available targets:"
+	@echo "  make release - Build and zip for all platforms"
+	@echo "  make clean   - Remove build directory"

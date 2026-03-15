@@ -4,6 +4,7 @@ go 1.25.4
 
 require (
 	filippo.io/age v1.3.1
+	golang.org/x/term v0.37.0
 	gopkg.in/ini.v1 v1.67.1
 )
 

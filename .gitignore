@@ -1,0 +1,24 @@
+# Go binary files
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Dependency directories
+/vendor/
+
+# Build output
+build/
+/bin/
+/obj/
+
+# GoLand IDE files
+.idea/
+
+# Go modules cache
+/go.sum
+
+# logs and temp files
+*.log
+*.tmp

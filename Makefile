@@ -1,7 +1,7 @@
 ﻿BINARY_NAME := spass
-VERSION     := 1.0.1
+VERSION     := 1.1.0
 BUILD_DIR   := build
-CMD_PATH    := ./cmd/spass.go
+CMD_PATH    := ./cmd
 
 PLATFORMS := \
 	linux/amd64 \
@@ -20,7 +20,7 @@ else
     ZIP   := zip -j
 endif
 
-.PHONY: all clean release help
+.PHONY: all clean release help test
 
 all: clean release
 
@@ -48,6 +48,9 @@ $(PLATFORMS):
 clean:
 	@echo "Cleaning build directory..."
 	$(RM)
+
+test:
+	go test ./...
 
 help:
 	@echo "Available targets:"

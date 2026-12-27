@@ -3,37 +3,38 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"encoding/base64"
+	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
-	"syscall"
+	"unicode"
+	"unicode/utf8"
 
 	"filippo.io/age"
 	"golang.org/x/term"
-	"gopkg.in/ini.v1"
 )
 
-const version = "1.0.1"
+const version = "1.1.0"
 
-var (
-	home, _    = os.UserHomeDir()
-	defaultDir = filepath.Join(home, ".config", "spass")
-	dbPath     = filepath.Join(defaultDir, "spass.db")
-)
+// app holds the streams of one invocation.
+type app struct {
+	stdin          io.Reader
+	stdout, stderr io.Writer
+	dir            string // database and default key directory
+	keyPath        string
+	silent         bool
+}
 
-// Main entry point for the spass program. Parses command line arguments and
-// runs the corresponding command. Available commands are "init", "list", "add",
-// "show", and "remove". If an invalid command is given, prints
-// usage instructions to stdout.
+// Main entry point. Every failure is reported to stderr with exit code 1.
 func main() {
 	keyFlag := flag.String("key", "", "Path to age secret key")
 	verFlag := flag.Bool("version", false, "Print version information")
-	silentFlag := flag.Bool("s", false, "Silent mode (no prompts for add)")
+	silentFlag := flag.Bool("s", false, "Silent mode (read the password from stdin)")
+	flag.Usage = func() { printUsage(os.Stderr) }
 	flag.Parse()
 
 	if *verFlag {
@@ -41,253 +42,373 @@ func main() {
 		return
 	}
 
-	args := flag.Args()
-	if len(args) < 1 {
-		printUsage()
-		return
-	}
-
-	finalKeyPath := *keyFlag
-	if finalKeyPath == "" {
-		finalKeyPath = os.Getenv("SPASS_KEY")
-	}
-	if finalKeyPath == "" {
-		finalKeyPath = filepath.Join(defaultDir, "age.key")
-	}
-
-	os.MkdirAll(defaultDir, 0700)
-
-	switch args[0] {
-	case "init":
-		initStore(finalKeyPath)
-	case "list":
-		list()
-	case "add":
-		if len(args) < 2 {
-			fmt.Println("Error: Missing service name. Usage: spass add <service>")
-			return
-		}
-		add(args[1], finalKeyPath, *silentFlag)
-	case "show":
-		if len(args) < 2 {
-			fmt.Println("Error: Missing service name. Usage: spass show <service>")
-			return
-		}
-		show(args[1], finalKeyPath)
-	case "remove":
-		if len(args) < 2 {
-			fmt.Println("Error: Missing service name. Usage: spass remove <service>")
-			return
-		}
-		remove(args[1])
-	default:
-		fmt.Printf("Unknown command: %s\n", args[0])
-		printUsage()
-	}
-}
-
-// Prints the usage instructions to stdout.
-func printUsage() {
-	fmt.Printf("spass  v%s - Simple Password Manager (Zero-Dependency & Automation Friendly)", version)
-	fmt.Println("\nUsage:")
-	fmt.Println("  spass [--key path] [-s] <command> [service]")
-	fmt.Println("\nCommands:")
-	fmt.Println("  init             Initialize a new key and database")
-	fmt.Println("  list             List all services in the database")
-	fmt.Println("  add <service>    Add/Update a password for a service")
-	fmt.Println("  show <service>   Decrypt and print password to stdout")
-	fmt.Println("  remove <service> Remove a service from the database")
-	fmt.Println("\nOptions:")
-	fmt.Println("  --key string     Path to age.key (overrides SPASS_KEY env)")
-	fmt.Println("  --version        Show version")
-	fmt.Println("  -s               Silent mode (no prompts for add)")
-}
-
-// Reads the identity key from the given path and returns an age.Identity.
-//
-// If the file does not exist, an error is printed to stderr and the program exits.
-// If the file format is invalid, an error is printed to stderr and the program exits.
-func getIdentity(path string) age.Identity {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: Identity key not found at %s\n", path)
+	a := &app{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, keyPath: *keyFlag, silent: *silentFlag}
+	if err := a.run(flag.Args()); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+// run executes a single command: "init", "list", "add", "show" or "remove".
+func (a *app) run(args []string) error {
+	if len(args) == 0 {
+		printUsage(a.stdout)
+		return nil
+	}
+
+	command := args[0]
+	wantArgs := map[string]int{"init": 1, "list": 1, "add": 2, "show": 2, "remove": 2}
+	n, known := wantArgs[command]
+	if !known {
+		printUsage(a.stderr)
+		return fmt.Errorf("unknown command %q", command)
+	}
+	if len(args) != n {
+		usage := "spass " + command
+		if n == 2 {
+			usage += " <service>"
+		}
+		return fmt.Errorf("wrong number of arguments, usage: %s", usage)
+	}
+
+	dir, err := configDir()
+	if err != nil {
+		return err
+	}
+	a.dir = dir
+	if a.keyPath == "" {
+		a.keyPath = os.Getenv("SPASS_KEY")
+	}
+	if a.keyPath == "" {
+		a.keyPath = filepath.Join(dir, "age.key")
+	}
+
+	switch command {
+	case "init":
+		return a.initStore()
+	case "list":
+		return a.list()
+	case "add":
+		return a.add(args[1])
+	case "show":
+		return a.show(args[1])
+	default:
+		return a.remove(args[1])
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintf(w, `spass v%s - Simple Password Manager (Automation Friendly)
+Usage:
+  spass [--key path] [-s] <command> [service]
+
+Commands:
+  init             Initialize a new key and database
+  list             List all services in the database
+  add <service>    Add/Update a password for a service
+  show <service>   Decrypt and print password to stdout
+  remove <service> Remove a service from the database
+
+Options:
+  --key string     Path to age.key (overrides SPASS_KEY env)
+  --version        Show version
+  -s               Read the password from stdin until EOF (for add)
+`, version)
+}
+
+// open returns the existing store, or errNoStore.
+func (a *app) open() (*sql.DB, error) {
+	ok, err := storeExists(a.dir)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errNoStore
+	}
+	return openStore(a.dir, a.stderr)
+}
+
+func (a *app) identity() (*age.X25519Identity, error) {
+	data, err := os.ReadFile(a.keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read identity key: %w", err)
 	}
 	id, err := age.ParseX25519Identity(strings.TrimSpace(string(data)))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: Invalid age key format\n")
-		os.Exit(1)
+		return nil, fmt.Errorf("invalid age key format in %s", a.keyPath)
 	}
-	return id
+	return id, nil
 }
 
-// Initialize a new key and database.
-//
-// If the key already exists, the user is prompted to confirm
-// overwriting the existing key. If the user enters "yes",
-// the key is overwritten. Otherwise, the function returns
-// without modifying the existing key.
-//
-// Creates the key and database directories if they do not
-// exist, and writes the key and empty database to disk.
-//
-// Prints the path to the key and the public recipient to stdout.
-func initStore(path string) {
-	if _, err := os.Stat(path); err == nil {
-		fmt.Printf("⚠ Key exists at %s. Overwrite? (type 'yes'): ", path)
-		var confirm string
-		fmt.Scanln(&confirm)
-		if confirm != "yes" {
-			return
+// initStore creates a new key and an empty database. It asks for confirmation
+// if a key already exists or the database holds any secrets.
+func (a *app) initStore() error {
+	keyExists, err := exists(a.keyPath)
+	if err != nil {
+		return err
+	}
+
+	db, err := openStore(a.dir, a.stderr)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM secrets").Scan(&count); err != nil {
+		return err
+	}
+
+	if keyExists || count > 0 {
+		if keyExists {
+			fmt.Fprintf(a.stderr, "⚠ Key exists at %s.\n", a.keyPath)
+		}
+		if count > 0 {
+			fmt.Fprintf(a.stderr, "⚠ Database holds %d secret(s), they will be deleted.\n", count)
+		}
+		fmt.Fprint(a.stderr, "Overwrite? (type 'yes'): ")
+		line, err := bufio.NewReader(a.stdin).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if strings.TrimSpace(line) != "yes" {
+			return errors.New("aborted, nothing was changed")
 		}
 	}
 
-	id, _ := age.GenerateX25519Identity()
-	os.MkdirAll(filepath.Dir(path), 0700)
-	os.WriteFile(path, []byte(id.String()+"\n"), 0600)
-	os.WriteFile(dbPath, []byte(""), 0600)
-	fmt.Printf("✨ Store initialized.\nKey location: %s\nPublic Recipient: %s\n", path, id.Recipient().String())
-}
-
-// List all services in the database.
-//
-// If the database does not exist, an error is printed.
-// If the database is empty, a message is printed.
-// Otherwise, the list of services is printed in alphabetical order.
-func list() {
-	cfg, err := ini.Load(dbPath)
+	id, err := age.GenerateX25519Identity()
 	if err != nil {
-		fmt.Println("Error: Database not found. Run 'init' first.")
-		return
+		return err
 	}
-	keys := cfg.Section("").KeyStrings()
-	if len(keys) == 0 {
-		fmt.Println("Database is empty.")
-		return
+
+	// The old secrets are deleted only if the new key is written successfully.
+	tx, err := db.Begin()
+	if err != nil {
+		return err
 	}
-	sort.Strings(keys)
-	fmt.Println("Services:")
-	for _, k := range keys {
-		fmt.Printf(" - %s\n", k)
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM secrets"); err != nil {
+		return err
 	}
+	if err := writeKey(a.keyPath, id.String()+"\n"); err != nil {
+		return fmt.Errorf("cannot write key: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(a.stdout, "✨ Store initialized.\nKey location: %s\nPublic Recipient: %s\n", a.keyPath, id.Recipient())
+	return nil
 }
 
-// Add a service to the database.
-//
-// If the silent flag is false, the program will prompt the user to enter a
-// password for the service. If the silent flag is true, the program will not
-// prompt the user and will instead use the argument passed to the function.
-//
-// The password is encrypted using the private key stored in the file
-// specified by the keyPath argument. If the keyPath argument is empty, the
-// program will look for the key in the following locations, in order of
-// priority:
-//
-// 1. CLI flag: --key /path/to/age.key
-// 2. Env var: SPASS_KEY=/secret/path/age.key
-// 3. Default: ~/.config/spass/age.key
-//
-// If the key is not found, the program will exit with an error.
-//
-// The encrypted password is stored in the database. If the database does
-// not exist, an error is printed.
-//
-// If the service is successfully added, a success message is printed.
-func add(service, keyPath string, silent bool) {
-	var pass string
-	if !silent {
-		fmt.Printf("Enter password for [%s]: ", service)
-		// Read password from terminal to avoid showing it
-		bytePass, err := term.ReadPassword(int(syscall.Stdin))
+// writeKey atomically replaces the key file with mode 0600. A symlinked key
+// (for example on a removable drive) is written through the link.
+func writeKey(path, content string) error {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		target, err := filepath.EvalSymlinks(path)
 		if err != nil {
-			fmt.Println("\nError reading password")
-			return
+			return err
 		}
-		pass = string(bytePass)
-		fmt.Println()
-	} else {
-		// Silent mode - read password from stdin
-		reader := bufio.NewReader(os.Stdin)
-		rawPass, _ := reader.ReadString('\n')
-		pass = strings.TrimSpace(rawPass)
+		path = target
 	}
-
-	if pass == "" {
-		fmt.Println("Error: Password cannot be empty")
-		return
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
 	}
-
-	id := getIdentity(keyPath).(*age.X25519Identity)
-	buf := &bytes.Buffer{}
-	w, _ := age.Encrypt(buf, id.Recipient())
-	w.Write([]byte(pass))
-	w.Close()
-
-	cfg, _ := ini.LooseLoad(dbPath)
-	cfg.Section("").Key(service).SetValue(base64.StdEncoding.EncodeToString(buf.Bytes()))
-	cfg.SaveTo(dbPath)
-	if !silent {
-		fmt.Println("✅ Saved.")
+	tmp, err := os.CreateTemp(dir, ".age.key-*") // created with mode 0600
+	if err != nil {
+		return err
 	}
+	defer os.Remove(tmp.Name())
+
+	_, err = tmp.WriteString(content)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
-// Show the password for a given service.
-//
-// The password is decrypted using the private key stored in
-// the file specified by the keyPath argument. If the keyPath
-// argument is empty, the program will look for the key in
-// the following locations, in order of priority:
-//
-// 1. CLI flag: --key /path/to/age.key
-// 2. Env var: SPASS_KEY=/secret/path/age.key
-// 3. Default: ~/.config/spass/age.key
-//
-// If the key is not found, the program will exit with an error.
-//
-// The decrypted password is printed to stdout. If the service is
-// not found, the program will exit with an error.
-func show(service, keyPath string) {
-	id := getIdentity(keyPath)
-	cfg, err := ini.Load(dbPath)
+func (a *app) list() error {
+	db, err := a.open()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: Database not found. Run 'init' first.\n")
-		return
+		return err
+	}
+	defer db.Close()
+
+	rows, err := db.Query("SELECT name FROM secrets ORDER BY name")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return err
 	}
 
-	val := cfg.Section("").Key(service).String()
-	if val == "" {
-		fmt.Fprintf(os.Stderr, "Error: Service '%s' not found.\n", service)
-		return
+	if len(names) == 0 {
+		fmt.Fprintln(a.stdout, "Database is empty.")
+		return nil
+	}
+	fmt.Fprintln(a.stdout, "Services:")
+	for _, name := range names {
+		fmt.Fprintf(a.stdout, " - %s\n", name)
+	}
+	return nil
+}
+
+// validateName rejects names that are easy to mistype or can garble a terminal.
+func validateName(name string) error {
+	switch {
+	case name == "":
+		return errors.New("service name cannot be empty")
+	case !utf8.ValidString(name):
+		return errors.New("service name must be valid UTF-8")
+	case strings.TrimSpace(name) != name:
+		return errors.New("service name cannot start or end with whitespace")
+	case strings.IndexFunc(name, unicode.IsControl) >= 0:
+		return errors.New("service name cannot contain control characters")
+	}
+	return nil
+}
+
+// readPassword prompts on a terminal. In silent mode it takes the whole stdin
+// and strips only one trailing line break.
+func (a *app) readPassword(service string) ([]byte, error) {
+	if a.silent {
+		data, err := io.ReadAll(a.stdin)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read password: %w", err)
+		}
+		if trimmed, ok := bytes.CutSuffix(data, []byte("\n")); ok {
+			data = bytes.TrimSuffix(trimmed, []byte("\r"))
+		}
+		return data, nil
 	}
 
-	enc, _ := base64.StdEncoding.DecodeString(val)
+	fmt.Fprintf(a.stdout, "Enter password for [%s]: ", service)
+	data, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(a.stdout)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read password (use -s for piped input): %w", err)
+	}
+	return data, nil
+}
+
+// add encrypts a password for the key's recipient and stores it.
+func (a *app) add(service string) error {
+	if err := validateName(service); err != nil {
+		return err
+	}
+	id, err := a.identity()
+	if err != nil {
+		return err
+	}
+	pass, err := a.readPassword(service)
+	if err != nil {
+		return err
+	}
+	if len(pass) == 0 {
+		return errors.New("password cannot be empty")
+	}
+
+	buf := &bytes.Buffer{}
+	w, err := age.Encrypt(buf, id.Recipient())
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(pass); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+
+	db, err := openStore(a.dir, a.stderr)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if err := putSecret(db, service, buf.Bytes()); err != nil {
+		return fmt.Errorf("cannot save secret: %w", err)
+	}
+	if !a.silent {
+		fmt.Fprintln(a.stdout, "✅ Saved.")
+	}
+	return nil
+}
+
+// show decrypts a password and prints it to stdout.
+func (a *app) show(service string) error {
+	id, err := a.identity()
+	if err != nil {
+		return err
+	}
+	db, err := a.open()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	var enc []byte
+	err = db.QueryRow("SELECT ciphertext FROM secrets WHERE name = ?", service).Scan(&enc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("service %q not found", service)
+	}
+	if err != nil {
+		return err
+	}
+
 	r, err := age.Decrypt(bytes.NewReader(enc), id)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: Decryption failed. Wrong key?\n")
-		return
+		return fmt.Errorf("decryption failed, wrong key? %w", err)
 	}
-	io.Copy(os.Stdout, r)
+	// Decrypt everything first so a damaged entry never prints a partial secret.
+	plain, err := io.ReadAll(r)
+	if err != nil {
+		return fmt.Errorf("decryption failed: %w", err)
+	}
+	if _, err := a.stdout.Write(plain); err != nil {
+		return err
+	}
 	// If stdout is a terminal, add a newline for readability
-	if fileInfo, _ := os.Stdout.Stat(); (fileInfo.Mode() & os.ModeCharDevice) != 0 {
-		fmt.Println()
+	if f, ok := a.stdout.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		fmt.Fprintln(a.stdout)
 	}
+	return nil
 }
 
-// Remove a service from the database.
-// If the service does not exist, an error is printed.
-// If the database does not exist, an error is printed.
-// If the service is successfully removed, a success message is printed.
-func remove(service string) {
-	cfg, err := ini.Load(dbPath)
+func (a *app) remove(service string) error {
+	db, err := a.open()
 	if err != nil {
-		fmt.Println("Error: Database not found.")
-		return
+		return err
 	}
-	if !cfg.Section("").HasKey(service) {
-		fmt.Printf("Error: Service '%s' does not exist.\n", service)
-		return
+	defer db.Close()
+
+	res, err := db.Exec("DELETE FROM secrets WHERE name = ?", service)
+	if err != nil {
+		return err
 	}
-	cfg.Section("").DeleteKey(service)
-	cfg.SaveTo(dbPath)
-	fmt.Printf("❌ Service '%s' removed.\n", service)
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("service %q does not exist", service)
+	}
+	fmt.Fprintf(a.stdout, "❌ Service '%s' removed.\n", service)
+	return nil
 }

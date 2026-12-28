@@ -8,6 +8,13 @@ export SPASS_KEY="${SPASS_KEY:-$HOME/.config/spass/age.key}"
 store="${PASSWORD_STORE_DIR:-$HOME/.password-store}"
 failed=0
 
+list=$(mktemp) || exit 1
+trap 'rm -f "$list"' EXIT
+if ! find "$store" -name '*.gpg' -print0 >"$list"; then
+    echo "FAILED: cannot read all of $store" >&2
+    failed=$((failed + 1))
+fi
+
 # Loop through existing pass secrets
 while IFS= read -r -d '' gpgfile; do
     # Convert file path to service name
@@ -22,7 +29,7 @@ while IFS= read -r -d '' gpgfile; do
         echo "FAILED: $service" >&2
         failed=$((failed + 1))
     fi
-done < <(find "$store" -name '*.gpg' -print0)
+done <"$list"
 
 if [ "$failed" -gt 0 ]; then
     echo "Done with $failed error(s)." >&2

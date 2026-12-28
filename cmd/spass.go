@@ -18,7 +18,7 @@ import (
 	"golang.org/x/term"
 )
 
-const version = "1.1.0"
+var version = "dev" // set by the Makefile via -ldflags
 
 // app holds the streams of one invocation.
 type app struct {
@@ -57,15 +57,20 @@ func (a *app) run(args []string) error {
 	}
 
 	command := args[0]
-	wantArgs := map[string]int{"init": 1, "list": 1, "add": 2, "show": 2, "remove": 2}
-	n, known := wantArgs[command]
+	// Number of arguments including the command; -1 means no upper limit.
+	limits := map[string][2]int{
+		"init": {1, 1}, "list": {1, 1}, "recipient": {1, 1},
+		"add": {2, 2}, "show": {2, 2}, "remove": {2, 2},
+		"export": {1, -1}, "import": {1, -1},
+	}
+	limit, known := limits[command]
 	if !known {
 		printUsage(a.stderr)
 		return fmt.Errorf("unknown command %q", command)
 	}
-	if len(args) != n {
+	if len(args) < limit[0] || (limit[1] >= 0 && len(args) > limit[1]) {
 		usage := "spass " + command
-		if n == 2 {
+		if limit[0] == 2 {
 			usage += " <service>"
 		}
 		return fmt.Errorf("wrong number of arguments, usage: %s", usage)
@@ -92,6 +97,12 @@ func (a *app) run(args []string) error {
 		return a.add(args[1])
 	case "show":
 		return a.show(args[1])
+	case "recipient":
+		return a.recipient()
+	case "export":
+		return a.export(args[1:])
+	case "import":
+		return a.importDump(args[1:])
 	default:
 		return a.remove(args[1])
 	}
@@ -108,6 +119,11 @@ Commands:
   add <service>    Add/Update a password for a service
   show <service>   Decrypt and print password to stdout
   remove <service> Remove a service from the database
+  recipient        Print the public key of this host
+  export -r <age1...> [service...]
+                   Export all or the listed secrets for another key
+  import [--overwrite | --skip-existing] [file]
+                   Import an export file (stdin if no file)
 
 Options:
   --key string     Path to age.key (overrides SPASS_KEY env)
@@ -148,15 +164,24 @@ func (a *app) initStore() error {
 		return err
 	}
 
-	db, err := openStore(a.dir, a.stderr)
+	// Nothing is created or migrated before the user confirms.
+	count, err := countSecrets(a.dir)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
 
-	var count int
-	if err := db.QueryRow("SELECT COUNT(*) FROM secrets").Scan(&count); err != nil {
+	// Work on the target of a symlinked key, so the backup stays next to it.
+	keyPath := a.keyPath
+	if keyExists {
+		if keyPath, err = filepath.EvalSymlinks(a.keyPath); err != nil {
+			return err
+		}
+	}
+	oldPath := keyPath + ".old"
+	if ok, err := exists(oldPath); err != nil {
 		return err
+	} else if ok {
+		return fmt.Errorf("%s is left from an interrupted init, restore or delete it first", oldPath)
 	}
 
 	if keyExists || count > 0 {
@@ -181,6 +206,18 @@ func (a *app) initStore() error {
 		return err
 	}
 
+	var oldKey []byte
+	if keyExists {
+		if oldKey, err = os.ReadFile(keyPath); err != nil {
+			return err
+		}
+	}
+	db, err := openStore(a.dir, a.stderr)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
 	// The old secrets are deleted only if the new key is written successfully.
 	tx, err := db.Begin()
 	if err != nil {
@@ -190,11 +227,28 @@ func (a *app) initStore() error {
 	if _, err := tx.Exec("DELETE FROM secrets"); err != nil {
 		return err
 	}
+	// Until the commit succeeds the old key stays on disk as age.key.old.
+	if keyExists {
+		if err := writeKey(oldPath, string(oldKey)); err != nil {
+			return fmt.Errorf("cannot save the old key: %w", err)
+		}
+	}
 	if err := writeKey(a.keyPath, id.String()+"\n"); err != nil {
+		os.Remove(oldPath)
 		return fmt.Errorf("cannot write key: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
+		if keyExists {
+			if restoreErr := os.Rename(oldPath, keyPath); restoreErr != nil {
+				return fmt.Errorf("%w; the old key is in %s", err, oldPath)
+			}
+		}
 		return err
+	}
+	if keyExists {
+		if err := os.Remove(oldPath); err != nil {
+			fmt.Fprintf(a.stderr, "Warning: could not delete %s: %v\n", oldPath, err)
+		}
 	}
 
 	fmt.Fprintf(a.stdout, "✨ Store initialized.\nKey location: %s\nPublic Recipient: %s\n", a.keyPath, id.Recipient())
@@ -325,15 +379,8 @@ func (a *app) add(service string) error {
 		return errors.New("password cannot be empty")
 	}
 
-	buf := &bytes.Buffer{}
-	w, err := age.Encrypt(buf, id.Recipient())
+	enc, err := encrypt(id.Recipient(), pass)
 	if err != nil {
-		return err
-	}
-	if _, err := w.Write(pass); err != nil {
-		return err
-	}
-	if err := w.Close(); err != nil {
 		return err
 	}
 
@@ -342,7 +389,7 @@ func (a *app) add(service string) error {
 		return err
 	}
 	defer db.Close()
-	if err := putSecret(db, service, buf.Bytes()); err != nil {
+	if err := putSecret(db, service, enc); err != nil {
 		return fmt.Errorf("cannot save secret: %w", err)
 	}
 	if !a.silent {
@@ -372,14 +419,9 @@ func (a *app) show(service string) error {
 		return err
 	}
 
-	r, err := age.Decrypt(bytes.NewReader(enc), id)
+	plain, err := decrypt(id, bytes.NewReader(enc))
 	if err != nil {
 		return fmt.Errorf("decryption failed, wrong key? %w", err)
-	}
-	// Decrypt everything first so a damaged entry never prints a partial secret.
-	plain, err := io.ReadAll(r)
-	if err != nil {
-		return fmt.Errorf("decryption failed: %w", err)
 	}
 	if _, err := a.stdout.Write(plain); err != nil {
 		return err

@@ -16,7 +16,8 @@ Unlike traditional managers, `spass` eliminates the need for GPG agents or compl
 ### Installation
 Build the binary from source:
 ```bash
-make 
+make build   # host binary in dist/
+make all     # zip archives for all platforms in dist/
 # or 
 go build -o spass ./cmd
 ```
@@ -60,6 +61,26 @@ spass remove gitpass
 ```bash
 spass list
 ```
+
+## 🔁 Moving Secrets Between Hosts
+No private key has to be shared. The export is encrypted for the public key of the receiving host.
+
+```bash
+# on the new host
+spass init
+spass recipient                              # prints age1...
+
+# on the old host
+spass export -r age1... > dump.age           # everything
+spass export -r age1... git smtp > dump.age  # only the listed services
+
+# on the new host
+spass import dump.age
+```
+
+The export is a text (armored age) file that also hides the service names. If a service already exists, `import` changes nothing and lists it. Use `--overwrite` or `--skip-existing` to continue. In Windows PowerShell 5 use `cmd` for the redirection, because PowerShell re-encodes the file.
+
+To back up a host, keep a copy of `age.key` and `spass.sqlite` while no write is running.
 
 ## 🔐 Security & Architecture
 

@@ -61,6 +61,41 @@ func storeExists(dir string) (bool, error) {
 	return false, nil
 }
 
+// countSecrets returns the number of stored secrets without creating or
+// migrating anything.
+func countSecrets(dir string) (int, error) {
+	path := filepath.Join(dir, dbName)
+	ok, err := exists(path)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		db, err := sql.Open("sqlite", path+dsnOptions)
+		if err != nil {
+			return 0, err
+		}
+		defer db.Close()
+		var version, count int
+		if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+			return 0, err
+		}
+		if version != 0 {
+			err := db.QueryRow("SELECT COUNT(*) FROM secrets").Scan(&count)
+			return count, err
+		}
+	}
+
+	legacy := filepath.Join(dir, legacyName)
+	if ok, err := exists(legacy); err != nil || !ok {
+		return 0, err
+	}
+	cfg, err := ini.Load(legacy)
+	if err != nil {
+		return 0, fmt.Errorf("cannot read %s: %w", legacy, err)
+	}
+	return len(cfg.Section("").Keys()), nil
+}
+
 // openStore opens the database, creating it and importing the legacy INI file
 // when needed. Warnings about the import are written to warn.
 func openStore(dir string, warn io.Writer) (*sql.DB, error) {
